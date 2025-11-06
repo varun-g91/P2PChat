@@ -55,7 +55,7 @@ fun ChatScreen(
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text(session.otherPeer.deviceName) },
+                title = { Text(session.otherPeerName) },
                 actions = {
                     IconButton(onClick = {
                         coroutineScope.launch { viewModel.disconnect() }
@@ -102,7 +102,7 @@ fun ChatScreen(
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             items(messages) { message ->
-                val isSentByMe = message.senderId == session.thisPeer.deviceAddress
+                val isSentByMe = message.senderId == session.thisPeerId
                 MessageBubble(message = message, isSentByMe = isSentByMe)
             }
         }

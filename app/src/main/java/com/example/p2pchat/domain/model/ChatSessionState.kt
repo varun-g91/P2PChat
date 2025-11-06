@@ -4,9 +4,10 @@ import androidx.compose.runtime.Immutable
 
 @Immutable
 data class ChatSessionState(
-    val thisPeer: Peer,
-    val otherPeer: Peer,
-    val messages: List<Message> = emptyList(),
+    val thisPeerId: String,
+    val thisPeerName: String,
+    val otherPeerId: String?,
+    val otherPeerName: String,
     val connectionStatus: ConnectionStatus = ConnectionStatus.DISCONNECTED,
-    val typingPeer: Peer? = null
+    val messages: List<Message> = emptyList(),
 )

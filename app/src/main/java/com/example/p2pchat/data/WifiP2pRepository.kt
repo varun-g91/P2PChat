@@ -20,6 +20,7 @@ import com.example.p2pchat.domain.model.ConnectionState
 import com.example.p2pchat.domain.model.ConnectionStatus
 import com.example.p2pchat.domain.model.DiscoveryState
 import com.example.p2pchat.domain.model.Message
+import com.example.p2pchat.domain.model.P2pPacket
 import com.example.p2pchat.domain.model.Peer
 import com.example.p2pchat.domain.services.P2pBroadcastReceiver
 import com.example.p2pchat.domain.services.P2pDataTransportService
@@ -34,6 +35,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.util.UUID
@@ -44,6 +46,7 @@ class WifiP2pRepository(
     private val coroutineScope: CoroutineScope,
     private val chatSocketManager: ChatSocketManager
 ) : P2pRepository {
+
 
     private val _TAG = this::class.simpleName
 
@@ -64,6 +67,10 @@ class WifiP2pRepository(
 
     private val _chatSessionState = MutableStateFlow<ChatSessionState?>(null)
     override val chatSessionState: StateFlow<ChatSessionState?> = _chatSessionState.asStateFlow()
+
+    // Peer Id
+    private val thisPeerId = UUID.randomUUID().toString()
+    private var otherPeerId: String? = null
 
     private var thisDevice: Peer? = null
     private var otherDevice: Peer? = null
@@ -157,6 +164,8 @@ class WifiP2pRepository(
     private suspend fun clearConnectionAndStopService() {
         dataTransferService?.stop()
         dataTransferService = null
+        otherPeerId = null
+        chatSocketManager.close()
         withContext(Dispatchers.Main) {
             _connectionState.value = ConnectionState.Disconnected
             _chatSessionState.value = null
@@ -166,14 +175,34 @@ class WifiP2pRepository(
     private fun onDataReceived(rawData: String) {
         coroutineScope.launch(Dispatchers.IO) {
             try {
-                val message = Json.decodeFromString<Message>(rawData)
-                withContext(Dispatchers.Main) {
-                    _chatSessionState.update { state ->
-                        state?.copy(messages = state.messages + message)
+                val packet = Json.decodeFromString<P2pPacket>(rawData)
+                when(packet) {
+                    is P2pPacket.Handshake -> {
+                        Log.d(_TAG, "Received handshake packet, PeerID: ${packet.peerId}, Name: ${packet.deviceName}")
+
+                        otherPeerId = packet.peerId
+                        withContext(Dispatchers.Main) {
+                            _chatSessionState.update { state ->
+                                state?.copy(
+                                    otherPeerId = packet.peerId,
+                                    otherPeerName = packet.deviceName
+                                )
+                            }
+                        }
+                    }
+
+                    is P2pPacket.Chat -> {
+                        val message = packet.message
+                        Log.d(_TAG, "Chat message received from: ${message.senderId}")
+                        withContext(Dispatchers.Main) {
+                            _chatSessionState.update { state ->
+                                state?.copy(messages = state.messages + message)
+                            }
+                        }
                     }
                 }
             } catch (e: Exception) {
-                Log.e(_TAG, "Failed to parse message: $rawData", e)
+                Log.e(_TAG, "Failed to parse message: $rawData due to $e")
             }
         }
     }
@@ -185,14 +214,14 @@ class WifiP2pRepository(
             return
         }
 
-        val senderAddress = currentSession.thisPeer.deviceAddress
-        Log.d(_TAG, "Sender address: $senderAddress")
+        val senderId = currentSession.thisPeerId
+        Log.d(_TAG, "Sending message from $senderId to ${currentSession.otherPeerId}")
         coroutineScope.launch(Dispatchers.IO) {
             try {
                 val message = Message(
                     id = UUID.randomUUID().toString(),
                     text = text,
-                    senderId = senderAddress
+                    senderId = senderId
                 )
 
                 val localMessage = message.copy().apply { isSentByMe = true }
@@ -203,7 +232,9 @@ class WifiP2pRepository(
                     }
                 }
 
-                dataTransferService?.send(Json.encodeToString(message))
+                val packet = P2pPacket.Chat(message)
+
+                dataTransferService?.send(Json.encodeToString<P2pPacket>(packet))
             } catch (e: Exception) {
                 Log.e(_TAG, "Failed to send message: ${e.message}", e)
             }
@@ -240,30 +271,44 @@ class WifiP2pRepository(
                     return@launch
                 }
 
+                val thisPeerName = thisDevice!!.deviceName
+                val otherPeerName = otherPeerDevice.deviceName
+                otherPeerId = null
+
+                val handshakePacket = P2pPacket.Handshake(thisPeerId, thisPeerName)
+                val handshakePacketJson = Json.encodeToString<P2pPacket>(handshakePacket)
+
                 dataTransferService?.stop()
                 dataTransferService = null
                 dataTransferService = P2pDataTransportService(
                     coroutineScope,
-                    isGroupOwner,
-                    goIpAddress,
-                    ::onDataReceived,
-                    chatSocketManager
+                    isGroupOwner = isGroupOwner,
+                    groupOwnerAddress = goIpAddress,
+                    onDataReceived = ::onDataReceived,
+                    chatSocketManager = chatSocketManager,
+                    handshakePacketJson = handshakePacketJson,
+                    onConnectionFailed = {
+                        Log.e(_TAG, "P2P Transport Service failed to connect. Disconnecting.")
+                        // We must disconnect fully
+                        coroutineScope.launch {
+                            disconnect()
+                        }
+                    }
                 ).apply {
-                    delay(600)
+                    delay(1000)
                     start()
                 }
 
-                val thisPeer = thisDevice!!.copy(isGroupOwner = isGroupOwner)
-                val otherPeer = otherPeerDevice.toPeer()
-
                 withContext(Dispatchers.Main) {
                     _chatSessionState.value = ChatSessionState(
-                        thisPeer,
-                        otherPeer,
+                        thisPeerId = thisPeerId,
+                        thisPeerName = thisPeerName,
+                        otherPeerId = null,
+                        otherPeerName = otherPeerName,
                         messages = emptyList(),
                         connectionStatus = ConnectionStatus.CONNECTED
                     )
-                    _connectionState.value = ConnectionState.Connected(otherPeer)
+                    _connectionState.value = ConnectionState.Connected(otherPeerDevice.toPeer())
                 }
                 Log.d(_TAG, "Session and services are ready. This device is GO: $isGroupOwner.")
             } else {
