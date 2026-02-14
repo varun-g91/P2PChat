@@ -1,12 +1,14 @@
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
     alias(libs.plugins.kotlin.compose)
     alias(libs.plugins.jetbrains.kotlin.serialization)
+    alias(libs.plugins.google.ksp)
 }
 
 android {
-    namespace = "com.example.p2pchat"
+    namespace = "com.example.peerdirect"
     compileSdk = 36
 
     defaultConfig {
@@ -57,9 +59,22 @@ dependencies {
     implementation(libs.kotlinx.serialization.json)
 
     // Koin for Dependency Injection
-    implementation("io.insert-koin:koin-android:3.5.0")
-    implementation("io.insert-koin:koin-androidx-compose:3.5.0")
+    implementation(libs.koin.android)
+    implementation(libs.koin.androidx.compose)
 
+    // Room DB for local persistence
+    ksp(libs.androidx.room.compiler)
+    implementation(libs.androidx.room.ktx)
+    implementation(libs.androidx.room.runtime)
+
+    // Coil
+    implementation(libs.coil.compose)
+
+    // Activity-Compose
+    implementation(libs.androidx.activity.compose)
+
+    implementation(libs.androidx.core.splashscreen)
+    implementation(libs.androidx.material.icons.extended)
     testImplementation(libs.junit)
     androidTestImplementation(libs.androidx.junit)
     androidTestImplementation(libs.androidx.espresso.core)
