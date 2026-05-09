@@ -8,5 +8,6 @@ data class UserProfile(
     @PrimaryKey val id: Int = 1,
     val peerId: String,
     val username: String,
-    val profileImageUri: String?
+    val profileImageUri: String?,
+    val publicKey: String? // Base64 encoded public key
 )

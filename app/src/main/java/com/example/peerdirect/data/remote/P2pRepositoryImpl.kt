@@ -5,7 +5,6 @@ import android.content.Context
 import android.content.IntentFilter
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.net.Uri
 import android.net.wifi.WpsInfo
 import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pDevice
@@ -21,6 +20,7 @@ import com.example.peerdirect.data.local.ConnectedPeerDao
 import com.example.peerdirect.data.models.ConnectedPeer
 import com.example.peerdirect.domain.interfaces.P2pRepository
 import com.example.peerdirect.domain.managers.ChatSocketManager
+import com.example.peerdirect.domain.managers.CryptoManager
 import com.example.peerdirect.domain.model.ChatSessionState
 import com.example.peerdirect.domain.model.ConnectionState
 import com.example.peerdirect.domain.model.ConnectionStatus
@@ -28,6 +28,7 @@ import com.example.peerdirect.domain.model.DiscoveryState
 import com.example.peerdirect.domain.model.Message
 import com.example.peerdirect.domain.model.P2pPacket
 import com.example.peerdirect.domain.model.Peer
+import com.example.peerdirect.domain.model.PeerProfile
 import com.example.peerdirect.domain.repository.UserProfileRepository
 import com.example.peerdirect.domain.services.P2pBroadcastReceiver
 import com.example.peerdirect.domain.services.P2pDataTransportService
@@ -45,27 +46,31 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.ByteArrayOutputStream
 import java.util.UUID
 import kotlin.coroutines.resume
 import androidx.core.graphics.scale
 import androidx.core.net.toUri
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 class P2pRepositoryImpl(
     private val context: Context,
     private val coroutineScope: CoroutineScope,
     private val chatSocketManager: ChatSocketManager,
     private val userProfileRepository: UserProfileRepository,
-    private val connectedPeerDao: ConnectedPeerDao
+    private val connectedPeerDao: ConnectedPeerDao,
+    private val json: Json
 ) : P2pRepository {
 
 
     private val _TAG = this::class.simpleName
 
-    private val manager: WifiP2pManager =
+    private val manager: WifiP2pManager = 
         context.getSystemService(Context.WIFI_P2P_SERVICE) as WifiP2pManager
-    private val channel: WifiP2pManager.Channel =
+    private val channel: WifiP2pManager.Channel = 
         manager.initialize(context, Looper.getMainLooper(), null)
 
     // State Flows
@@ -80,8 +85,8 @@ class P2pRepositoryImpl(
 
     // Map internal DB entity to Domain model
     override val recentPeers: Flow<List<Peer>> = connectedPeerDao.getAllConnectedPeers()
-        .map { list ->
-            list.map { dbPeer ->
+        .map { list -> 
+            list.map { dbPeer -> 
                 Peer(
                     deviceName = dbPeer.deviceName,
                     deviceAddress = dbPeer.deviceAddress ?: "",
@@ -95,14 +100,12 @@ class P2pRepositoryImpl(
     private val _chatSessionState = MutableStateFlow<ChatSessionState?>(null)
     override val chatSessionState: StateFlow<ChatSessionState?> = _chatSessionState.asStateFlow()
 
-    // Peer Id
-    private val thisPeerId = UUID.randomUUID().toString()
-    private var otherPeerId: String? = null
-
     private var thisDevice: Peer? = null
-    private var otherDevice: Peer? = null
     private var dataTransferService: P2pDataTransportService? = null
     private var connectionJob: Job? = null
+    private val connectionMutex = Mutex()
+    @Volatile
+    private var isServiceStartingOrRunning = false
 
     private val receiver = P2pBroadcastReceiver(manager, channel, this)
     private val intentFilter = IntentFilter().apply {
@@ -153,7 +156,7 @@ class P2pRepositoryImpl(
 
     @RequiresPermission(allOf = [Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.NEARBY_WIFI_DEVICES])
     override fun connect(peer: Peer) {
-        val config =
+        val config = 
             WifiP2pConfig().apply { deviceAddress = peer.deviceAddress; wps.setup = WpsInfo.PBC }
         manager.connect(
             channel,
@@ -166,16 +169,18 @@ class P2pRepositoryImpl(
     }
 
     override suspend fun disconnect() {
-        connectionJob?.cancel()
-        withContext(Dispatchers.IO) {
-            clearConnectionAndStopService()
-            suspendCancellableCoroutine<Unit> { continuation ->
-                manager.removeGroup(
-                    channel,
-                    actionListener(
-                        "Group removed successfully.",
-                        "Failed to remove group."
-                    ) { continuation.resume(Unit) })
+        connectionMutex.withLock {
+            connectionJob?.cancel()
+            withContext(Dispatchers.IO) {
+                clearConnectionAndStopService()
+                suspendCancellableCoroutine<Unit> { continuation ->
+                    manager.removeGroup(
+                        channel,
+                        actionListener(
+                            "Group removed successfully.",
+                            "Failed to remove group."
+                        ) { continuation.resume(Unit) })
+                }
             }
         }
     }
@@ -187,7 +192,7 @@ class P2pRepositoryImpl(
     override fun updatePeersList(devices: Collection<WifiP2pDevice>) {
         coroutineScope.launch(Dispatchers.IO) {
             val currentDeviceAddress = thisDevice?.deviceAddress
-            val peers =
+            val peers = 
                 devices.map { it.toPeer() }.filter { it.deviceAddress != currentDeviceAddress }
             withContext(Dispatchers.Main) { _discoveredPeers.value = peers }
         }
@@ -196,7 +201,7 @@ class P2pRepositoryImpl(
     private suspend fun clearConnectionAndStopService() {
         dataTransferService?.stop()
         dataTransferService = null
-        otherPeerId = null
+        isServiceStartingOrRunning = false
         chatSocketManager.close()
         withContext(Dispatchers.Main) {
             _connectionState.value = ConnectionState.Disconnected
@@ -204,95 +209,133 @@ class P2pRepositoryImpl(
         }
     }
 
-    private fun onDataReceived(rawData: String) {
-        coroutineScope.launch(Dispatchers.IO) {
-            try {
-                val packet = Json.Default.decodeFromString<P2pPacket>(rawData)
-                when(packet) {
-                    is P2pPacket.Handshake -> {
-                        Log.d(_TAG, "Received handshake packet, PeerID: ${packet.peerId}, userName: ${packet.userName}")
+    private fun onHandshakeCompleted(peerProfile: PeerProfile) {
+        coroutineScope.launch(Dispatchers.Main) {
+            Log.d(_TAG, "Handshake completed with ${peerProfile.userName}. Deriving session key.")
+            val remotePublicKey = CryptoManager.stringToPublicKey(peerProfile.publicKey)
+            if (remotePublicKey == null) {
+                Log.e(_TAG, "Failed to parse remote public key.")
+                disconnect()
+                return@launch
+            }
 
-                        otherPeerId = packet.peerId
-                        withContext(Dispatchers.Main) {
-                            _chatSessionState.update { state ->
-                                state?.copy(
-                                    otherPeerId = packet.peerId,
-                                    otherPeerName = packet.userName
-                                )
-                            }
-                        }
+            val sessionKey = CryptoManager.performKeyAgreement(remotePublicKey)
+            if (sessionKey == null) {
+                Log.e(_TAG, "Key agreement failed.")
+                disconnect()
+                return@launch
+            }
+
+            Log.d(_TAG, "Session key derived successfully!")
+            _chatSessionState.update { state ->
+                state?.copy(
+                    otherPeerId = peerProfile.peerId,
+                    otherPeerName = peerProfile.userName,
+                    sessionKey = sessionKey
+                )
+            }
+        }
+    }
+
+    private fun onPacketReceived(packet: P2pPacket) {
+        coroutineScope.launch(Dispatchers.Main) {
+            when (packet) {
+                is P2pPacket.Handshake -> {
+                    Log.w(_TAG, "Received handshake packet in general listener.")
+                }
+
+                is P2pPacket.ProfileImage -> {
+                    Log.d(_TAG, "Received profile image from: ${packet.header.sourceDeviceId}")
+                    _chatSessionState.update { it?.copy(otherPeerImageBase64 = packet.imageBase64) }
+                }
+
+                is P2pPacket.Chat -> {
+                    val message = packet.message.apply { isSentByMe = false }
+                    Log.d(_TAG, "Unencrypted chat message received from: ${message.senderId}")
+                    _chatSessionState.update { it?.copy(messages = it.messages + message) }
+                }
+
+                is P2pPacket.EncryptedMessage -> {
+                    val sessionKey = _chatSessionState.value?.sessionKey
+                    if (sessionKey == null) {
+                        Log.e(_TAG, "Received encrypted message but no session key is available.")
+                        return@launch
+                    }
+                    val iv = Base64.decode(packet.iv, Base64.NO_WRAP)
+                    val encryptedPayload = Base64.decode(packet.encryptedPayload, Base64.NO_WRAP)
+
+                    val decryptedBytes = CryptoManager.decryptWithAes(encryptedPayload, iv, sessionKey)
+                    if (decryptedBytes == null) {
+                        Log.e(_TAG, "Failed to decrypt message from ${packet.header.sourceDeviceId}")
+                        return@launch
                     }
 
-                    is P2pPacket.ProfileImage -> {
-                        Log.d(_TAG, "Received profile image from: ${packet.peerId}")
-                        withContext(Dispatchers.Main) {
-                            _chatSessionState.update { state ->
-                                state?.copy(otherPeerImageBase64 = packet.imageBase64)
-                            }
-                        }
-                    }
-
-                    is P2pPacket.Chat -> {
-                        val message = packet.message
-                        Log.d(_TAG, "Chat message received from: ${message.senderId}")
-                        withContext(Dispatchers.Main) {
-                            _chatSessionState.update { state ->
-                                state?.copy(messages = state.messages + message)
-                            }
-                        }
+                    try {
+                        val messageJson = String(decryptedBytes, Charsets.UTF_8)
+                        val message = Json.decodeFromString<Message>(messageJson).apply { isSentByMe = false }
+                        Log.d(_TAG, "Decrypted message: '${message.text}'")
+                        _chatSessionState.update { it?.copy(messages = it.messages + message) }
+                    } catch (e: Exception) {
+                        Log.e(_TAG, "Failed to decode decrypted message JSON", e)
                     }
                 }
-            } catch (e: Exception) {
-                Log.e(_TAG, "Failed to parse message: $rawData due to $e")
             }
         }
     }
 
     override fun sendMessage(text: String) {
-        val currentSession = _chatSessionState.value
-        if (currentSession == null) {
+        val currentSession = _chatSessionState.value ?: run {
             Log.e(_TAG, "Cannot send message, no active session.")
             return
         }
+        val sessionKey = currentSession.sessionKey ?: run {
+            Log.e(_TAG, "Cannot send message, no session key.")
+            return
+        }
 
-        val senderId = currentSession.thisPeerId
-        Log.d(_TAG, "Sending message from $senderId to ${currentSession.otherPeerId}")
         coroutineScope.launch(Dispatchers.IO) {
             try {
                 val message = Message(
                     id = UUID.randomUUID().toString(),
                     text = text,
-                    senderId = senderId
+                    senderId = currentSession.thisPeerId
                 )
 
                 val localMessage = message.copy().apply { isSentByMe = true }
                 withContext(Dispatchers.Main) {
-                    _chatSessionState.update { state ->
-                        // Add the 'localMessage' to the list
-                        state?.copy(messages = state.messages + localMessage)
-                    }
+                    _chatSessionState.update { it?.copy(messages = it.messages + localMessage) }
                 }
 
-                val packet = P2pPacket.Chat(message)
+                val messageJson = Json.encodeToString(message)
+                val (encryptedPayload, iv) = CryptoManager.encryptWithAes(messageJson.toByteArray(Charsets.UTF_8), sessionKey)
 
-                dataTransferService?.send(Json.Default.encodeToString<P2pPacket>(packet))
+                val packet = P2pPacket.EncryptedMessage(
+                    header = com.example.peerdirect.domain.model.PacketHeader(
+                        sourceDeviceId = currentSession.thisPeerId,
+                        destinationDeviceId = currentSession.otherPeerId ?: "",
+                        ttl = 1,
+                        packetType = com.example.peerdirect.domain.model.PacketType.ENCRYPTED_MESSAGE
+                    ),
+                    encryptedPayload = Base64.encodeToString(encryptedPayload, Base64.NO_WRAP),
+                    iv = Base64.encodeToString(iv, Base64.NO_WRAP)
+                )
+
+                dataTransferService?.send(packet)
+                Log.d(_TAG, "Sent encrypted message.")
+
             } catch (e: Exception) {
-                Log.e(_TAG, "Failed to send message: ${e.message}", e)
+                Log.e(_TAG, "Failed to send encrypted message", e)
             }
         }
     }
 
-    // Helper to compress and encode image
     private fun encodeProfileImage(uriString: String?): String? {
         if (uriString == null) return null
         return try {
             val uri = uriString.toUri()
             val inputStream = context.contentResolver.openInputStream(uri)
             val bitmap = BitmapFactory.decodeStream(inputStream)
-            
-            // Resize to max 200x200
             val scaledBitmap = bitmap.scale(200, 200)
-            
             val outputStream = ByteArrayOutputStream()
             scaledBitmap.compress(Bitmap.CompressFormat.JPEG, 70, outputStream)
             val bytes = outputStream.toByteArray()
@@ -305,102 +348,113 @@ class P2pRepositoryImpl(
 
     @RequiresPermission(allOf = [Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.NEARBY_WIFI_DEVICES])
     override fun handleConnectionChange() {
-        connectionJob?.cancel()
+        if (connectionJob?.isActive == true) {
+            Log.d(_TAG, "Connection change already being processed; skipping duplicate event.")
+            return
+        }
         connectionJob = coroutineScope.launch(Dispatchers.IO) {
-            val info = requestConnectionInfo()
-            if (info?.groupFormed == true && info.groupOwnerAddress != null) {
-                val goIpAddress = info.groupOwnerAddress.hostAddress
-                if (goIpAddress.isNullOrEmpty()) {
-                    Log.e(_TAG, "Group Owner IP is null or empty, cannot proceed.")
-                    clearConnectionAndStopService()
-                    return@launch
+            connectionMutex.withLock {
+                if (isServiceStartingOrRunning || dataTransferService != null) {
+                    Log.d(_TAG, "Transport service already starting/running; ignoring redundant connection change event.")
+                    return@withLock
                 }
+                val info = requestConnectionInfo()
+                if (info?.groupFormed == true && info.groupOwnerAddress != null) {
+                    val goIpAddress = info.groupOwnerAddress.hostAddress
+                    if (goIpAddress.isNullOrEmpty()) {
+                        Log.e(_TAG, "Group Owner IP is null or empty, cannot proceed.")
+                        clearConnectionAndStopService()
+                        return@withLock
+                    }
 
-                val group = requestGroupInfo()
-                if (group == null || thisDevice == null) {
-                    Log.w(_TAG, "Group info or thisDevice is null. Resetting.")
-                    clearConnectionAndStopService()
-                    return@launch
-                }
+                    val group = requestGroupInfo()
+                    if (group == null || thisDevice == null) {
+                        Log.w(_TAG, "Group info or thisDevice is null. Resetting.")
+                        clearConnectionAndStopService()
+                        return@withLock
+                    }
 
-                Log.d(_TAG, "Group formed!\nSSID: ${group.networkName}\nPassphrase:${group.passphrase}")
+                    Log.d(_TAG, "Group formed!\nSSID: ${group.networkName}\nPassphrase:${group.passphrase}")
 
-                val isGroupOwner = group.isGroupOwner
-                val otherPeerDevice =
-                    if (isGroupOwner) group.clientList.firstOrNull() else group.owner
-                otherDevice = otherPeerDevice?.toPeer()
-                if (otherPeerDevice == null) {
-                    Log.w(_TAG, "Could not determine the other peer. Resetting.")
-                    clearConnectionAndStopService()
-                    return@launch
-                }
+                    val isGroupOwner = group.isGroupOwner
+                    val otherPeerDevice = 
+                        if (isGroupOwner) group.clientList.firstOrNull() else group.owner
+                    if (otherPeerDevice == null) {
+                        Log.w(_TAG, "Could not determine the other peer. Resetting.")
+                        clearConnectionAndStopService()
+                        return@withLock
+                    }
 
-                // SAVE PEER TO DB
-                connectedPeerDao.insertPeer(
-                    ConnectedPeer(
-                        deviceAddress = otherPeerDevice.deviceAddress,
-                        deviceName = otherPeerDevice.deviceName ?: "Unknown",
-                        lastConnected = System.currentTimeMillis()
+                    isServiceStartingOrRunning = true
+
+                    connectedPeerDao.insertPeer(
+                        ConnectedPeer(
+                            deviceAddress = otherPeerDevice.deviceAddress,
+                            deviceName = otherPeerDevice.deviceName ?: "Unknown",
+                            lastConnected = System.currentTimeMillis()
+                        )
                     )
-                )
 
-                val thisPeerName = thisDevice!!.deviceName
-                val otherPeerName = otherPeerDevice.deviceName
-                otherPeerId = null
+                    val currentProfile = userProfileRepository.userProfile.first()
+                    if (currentProfile == null) {
+                        Log.e(_TAG, "Cannot start session, user profile not found.")
+                        disconnect()
+                        return@withLock
+                    }
 
-                val currentProfile = userProfileRepository.userProfile.first()
-                val currentUserName = currentProfile?.username ?: "Unknown"
-                val currentImageUri = currentProfile?.profileImageUri
+                    withContext(Dispatchers.Main) {
+                        _chatSessionState.value = ChatSessionState(
+                            thisPeerId = currentProfile.peerId,
+                            thisPeerName = currentProfile.username,
+                            otherPeerId = null,
+                            otherPeerName = otherPeerDevice.deviceName ?: "Unknown",
+                            messages = emptyList(),
+                            connectionStatus = ConnectionStatus.CONNECTED
+                        )
+                        _connectionState.value = ConnectionState.Connected(otherPeerDevice.toPeer())
+                    }
 
-                val handshakePacket = P2pPacket.Handshake(thisPeerId, thisPeerName, currentUserName)
-                val handshakePacketJson = Json.Default.encodeToString<P2pPacket>(handshakePacket)
-
-                dataTransferService?.stop()
-                dataTransferService = null
-                dataTransferService = P2pDataTransportService(
-                    coroutineScope,
-                    isGroupOwner = isGroupOwner,
-                    groupOwnerAddress = goIpAddress,
-                    onDataReceived = ::onDataReceived,
-                    chatSocketManager = chatSocketManager,
-                    handshakePacketJson = handshakePacketJson,
-                    onConnectionFailed = {
-                        Log.e(_TAG, "P2P Transport Service failed to connect. Disconnecting.")
-                        // We must disconnect fully
-                        coroutineScope.launch {
-                            disconnect()
+                    dataTransferService?.stop()
+                    dataTransferService = P2pDataTransportService(
+                        scope = coroutineScope,
+                        isGroupOwner = isGroupOwner,
+                        groupOwnerAddress = goIpAddress,
+                        userProfileRepository = userProfileRepository,
+                        chatSocketManager = chatSocketManager,
+                        json = json,
+                        onConnectionFailed = {
+                            Log.e(_TAG, "P2P Transport Service failed. Disconnecting.")
+                            isServiceStartingOrRunning = false
+                            coroutineScope.launch { disconnect() }
+                        },
+                        onHandshakeCompleted = ::onHandshakeCompleted,
+                        onPacketReceived = ::onPacketReceived
+                    ).apply {
+                        start()
+                        
+                        delay(1000)
+                        val encodedImage = encodeProfileImage(currentProfile.profileImageUri)
+                        if (encodedImage != null) {
+                            Log.d(_TAG, "Sending profile image packet...")
+                            val imagePacket = P2pPacket.ProfileImage(
+                                header = com.example.peerdirect.domain.model.PacketHeader(
+                                    sourceDeviceId = currentProfile.peerId,
+                                    destinationDeviceId = "", 
+                                    ttl = 1,
+                                    packetType = com.example.peerdirect.domain.model.PacketType.PROFILE_IMAGE
+                                ),
+                                peerId = currentProfile.peerId,
+                                imageBase64 = encodedImage
+                            )
+                            send(imagePacket)
                         }
                     }
-                ).apply {
-                    delay(1000)
-                    start()
-                    
-                    // Send Profile Image if available, right after start
-                    // We delay slightly more to ensure handshake is sent first (Handshake is sent by start())
-                    delay(500) 
-                    val encodedImage = encodeProfileImage(currentImageUri)
-                    if (encodedImage != null) {
-                        Log.d(_TAG, "Sending profile image packet...")
-                        val imagePacket = P2pPacket.ProfileImage(thisPeerId, encodedImage)
-                        send(Json.Default.encodeToString<P2pPacket>(imagePacket))
-                    }
-                }
 
-                withContext(Dispatchers.Main) {
-                    _chatSessionState.value = ChatSessionState(
-                        thisPeerId = thisPeerId,
-                        thisPeerName = thisPeerName,
-                        otherPeerId = null,
-                        otherPeerName = otherPeerName,
-                        messages = emptyList(),
-                        connectionStatus = ConnectionStatus.CONNECTED
-                    )
-                    _connectionState.value = ConnectionState.Connected(otherPeerDevice.toPeer())
+                    Log.d(_TAG, "Session and services are ready. This device is GO: $isGroupOwner.")
+                } else {
+                    Log.d(_TAG, "Connection lost or failed to form. Resetting state.")
+                    clearConnectionAndStopService()
                 }
-                Log.d(_TAG, "Session and services are ready. This device is GO: $isGroupOwner.")
-            } else {
-                Log.d(_TAG, "Connection lost or failed to form. Resetting state.")
-                clearConnectionAndStopService()
             }
         }
     }
@@ -410,19 +464,23 @@ class P2pRepositoryImpl(
     }
 
     suspend fun onDestroy() {
-        context.unregisterReceiver(receiver)
+        try {
+            context.unregisterReceiver(receiver)
+        } catch (e: Exception) {
+            Log.w(_TAG, "Receiver already unregistered or failed to unregister", e)
+        }
         disconnect()
     }
 
     @RequiresPermission(allOf = [Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.NEARBY_WIFI_DEVICES])
-    private suspend fun requestConnectionInfo(): WifiP2pInfo? =
-        suspendCancellableCoroutine { continuation ->
+    private suspend fun requestConnectionInfo(): WifiP2pInfo? = 
+        suspendCancellableCoroutine { continuation -> 
             manager.requestConnectionInfo(channel) { info -> continuation.resume(info) }
         }
 
     @RequiresPermission(allOf = [Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.NEARBY_WIFI_DEVICES])
-    private suspend fun requestGroupInfo(): WifiP2pGroup? =
-        suspendCancellableCoroutine { continuation ->
+    private suspend fun requestGroupInfo(): WifiP2pGroup? = 
+        suspendCancellableCoroutine { continuation -> 
             manager.requestGroupInfo(channel) { group -> continuation.resume(group) }
         }
 
@@ -447,11 +505,4 @@ private fun WifiP2pDevice.toPeer(): Peer {
         deviceAddress = this.deviceAddress,
         isGroupOwner = this.isGroupOwner
     )
-}
-
-private fun Peer.toWifiP2pDevice(): WifiP2pDevice {
-    return WifiP2pDevice().apply {
-        deviceAddress = this@toWifiP2pDevice.deviceAddress; deviceName =
-        this@toWifiP2pDevice.deviceName
-    }
 }

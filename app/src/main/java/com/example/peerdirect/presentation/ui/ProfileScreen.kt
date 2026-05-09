@@ -27,6 +27,9 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -196,6 +199,48 @@ fun ProfileScreen(
                  style = MaterialTheme.typography.bodyMedium,
                  color = MaterialTheme.colorScheme.onSurfaceVariant
             )
+
+            Spacer(modifier = Modifier.height(16.dp))
+
+            // Public Key Fingerprint
+            val fingerprint by viewModel.publicKeyFingerprint.collectAsState(initial = null)
+            fingerprint?.let {
+                Text(
+                    text = "Public Key Fingerprint (SHA-256):",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = it,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+
+            Spacer(modifier = Modifier.height(24.dp))
+
+            // QR Code for Profile Sharing
+            val qrCodeBitmap by viewModel.qrCodeBitmap.collectAsState(initial = null)
+            qrCodeBitmap?.let { bitmap ->
+                Text(
+                    text = "Scan to Share Profile",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Image(
+                    bitmap = bitmap.asImageBitmap(),
+                    contentDescription = "QR Code for Profile Sharing",
+                    modifier = Modifier
+                        .size(200.dp)
+                        .clip(RoundedCornerShape(8.dp))
+                        .background(Color.White)
+                        .padding(8.dp)
+                        .clickable { /* TODO: Implement full-screen QR code dialog */ }
+                )
+            }
 
             // Full screen image dialog logic
             userProfileImageUrl?.let { url ->

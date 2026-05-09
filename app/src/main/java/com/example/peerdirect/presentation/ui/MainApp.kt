@@ -30,9 +30,10 @@ import org.koin.compose.koinInject
 // 1. Add Onboarding to your Screen sealed class
 sealed class Screen(val route: String) {
     object Profile : Screen("profile")
-    object Onboarding : Screen("onboarding") // New Route
+    object Onboarding : Screen("onboarding")
     object PeerDiscovery : Screen("peer_discovery")
     object Chat : Screen("chat")
+    object PacketTracing : Screen("packet_tracing") // New Route
 }
 
 @SuppressLint("ComposableDestinationInComposeScope")
@@ -129,6 +130,9 @@ fun MainApp(modifier: Modifier = Modifier) {
                     viewModel = viewModel,
                     onProfileSelected = {
                         navController.navigate(Screen.Profile.route)
+                    },
+                    onNavigateToPacketTracing = {
+                        navController.navigate(Screen.PacketTracing.route)
                     }
                 )
             }
@@ -156,6 +160,10 @@ fun MainApp(modifier: Modifier = Modifier) {
             composable(Screen.Profile.route) {
                 val viewModel: UserProfileViewModel = koinViewModel()
                 ProfileScreen(viewModel = viewModel)
+            }
+
+            composable(Screen.PacketTracing.route) {
+                PacketTracingScreen(onNavigateBack = { navController.popBackStack() })
             }
         }
     }

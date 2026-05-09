@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
+import androidx.compose.material.icons.filled.Info
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -70,7 +71,8 @@ import androidx.compose.foundation.Image
 fun PeerDiscoveryScreen(
     modifier: Modifier = Modifier,
     viewModel: PeerDiscoveryViewModel = koinViewModel(),
-    onProfileSelected: () -> Unit
+    onProfileSelected: () -> Unit,
+    onNavigateToPacketTracing: () -> Unit
 ) {
     val _label = "PeerDiscoveryScreen"
 
@@ -101,6 +103,18 @@ fun PeerDiscoveryScreen(
                         Icon(
                             imageVector = Icons.Default.AccountCircle,
                             contentDescription = "Profile Settings",
+                            tint = MaterialTheme.colorScheme.onSurface
+                        )
+                    }
+                    IconButton(
+                        onClick = onNavigateToPacketTracing,
+                        modifier = Modifier
+                            .padding(end = 8.dp)
+                            .background(MaterialTheme.colorScheme.surfaceContainerHigh, CircleShape)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Info,
+                            contentDescription = "Packet Tracing",
                             tint = MaterialTheme.colorScheme.onSurface
                         )
                     }

@@ -65,8 +65,9 @@ class ChatSocketManager {
             } catch (e: IOException) {
                 Log.w(_TAG, "Listening error or socket closed", e)
             } finally {
-                Log.d(_TAG, "Listening loop finished. Cleaning up.")
-                close()
+                Log.d(_TAG, "Listening loop finished.")
+                // Do NOT close here, as the socket might be reused for subsequent listening
+                // The P2pDataTransportService is responsible for calling close() on the manager
             }
         }
     }

@@ -17,6 +17,7 @@ import org.koin.android.ext.koin.androidApplication
 import org.koin.core.module.dsl.viewModelOf
 import org.koin.dsl.bind
 import org.koin.dsl.module
+import org.koin.androidx.viewmodel.dsl.viewModel
 
 /**
  * 1. Database & User Profile Module
@@ -52,6 +53,9 @@ val coreModule = module {
     // Chat Socket Manager
     single { ChatSocketManager() }
 
+    // kotlinx.serialization
+    single { kotlinx.serialization.json.Json { ignoreUnknownKeys = true } }
+
     // WifiP2pRepository needs Application, Scope, ChatSocketManager, UserProfileRepository AND ConnectedPeerDao
     single {
         P2pRepositoryImpl(
@@ -59,7 +63,8 @@ val coreModule = module {
             get(), // CoroutineScope
             get(), // ChatSocketManager
             get(), // UserProfileRepository
-            get()  // ConnectedPeerDao
+            get(),  // ConnectedPeerDao
+            get() // Json
         )
     } bind P2pRepository::class
 }
@@ -68,10 +73,10 @@ val coreModule = module {
  * 3. ViewModel Module
  */
 val viewModelModule = module {
-    viewModelOf(::PeerDiscoveryViewModel)
-    viewModelOf(::ChatViewModel)
-    viewModelOf(::OnboardingViewModel)
-    viewModelOf(::UserProfileViewModel)
+    viewModel { PeerDiscoveryViewModel(get()) }
+    viewModel { ChatViewModel(get()) }
+    viewModel { OnboardingViewModel(get()) }
+    viewModel { UserProfileViewModel(get(), get()) }
 }
 
 /**
